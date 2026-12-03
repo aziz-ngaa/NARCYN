@@ -1479,7 +1479,7 @@ internal fun LandscapePlayerContent(
                                                 playPauseFocusRequester = playPauseFocusRequester,
                                                 text =
                                                     VintageClassicControlsText(
-                                                        shuffle = stringResource(Res.string.shuffle),
+                                                        shuffle = "Shuffle",
                                                         previous = stringResource(Res.string.previous),
                                                         play = stringResource(Res.string.play),
                                                         pause = stringResource(Res.string.pause),
