@@ -1,0 +1,207 @@
+name: Reusable Android Build
+
+on:
+  workflow_call:
+    inputs:
+      run-verification:
+        description: Run tests and launch checks
+        required: false
+        default: false
+        type: boolean
+      assemble:
+        description: Assemble the APK
+        required: false
+        default: true
+        type: boolean
+      variant:
+        description: Android build variant
+        required: false
+        default: release
+        type: string
+      upload-artifact:
+        description: Upload the APK as a workflow artifact
+        required: false
+        default: true
+        type: boolean
+      artifact-name:
+        description: Workflow artifact name
+        required: false
+        default: android-build
+        type: string
+      staging-release-tag:
+        description: Draft release tag used for cross-job package handoff
+        required: false
+        default: ''
+        type: string
+      cache-read-only:
+        description: Keep the Gradle cache read-only
+        required: false
+        default: false
+        type: boolean
+      require-signing:
+        description: Fail unless the release APK is signed
+        required: false
+        default: false
+        type: boolean
+      upload-sentry:
+        description: Require Sentry credentials and upload release mappings
+        required: false
+        default: false
+        type: boolean
+      app-version:
+        description: Override gradle.properties appVersion
+        required: false
+        default: ''
+        type: string
+    secrets:
+      GRADLE_ENCRYPTION_KEY:
+        required: false
+      KEYSTORE_PATH:
+        required: false
+      KEYSTORE_PASSWORD:
+        required: false
+      KEY_ALIAS:
+        required: false
+      KEY_PASSWORD:
+        required: false
+      SENTRY_AUTH_TOKEN:
+        required: false
+      LASTFM_API_KEY:
+        required: false
+      LASTFM_SECRET:
+        required: false
+      LYPRIO_BASE_URL:
+        required: false
+      LYPRIO_HMAC_KEY:
+        required: false
+
+jobs:
+  build:
+    name: APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Validate build configuration
+        id: config
+        shell: bash
+        env:
+          APP_VERSION_OVERRIDE: ${{ inputs.app-version }}
+          BUILD_VARIANT: ${{ inputs.variant }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_VARIANT" != "debug" && "$BUILD_VARIANT" != "release" && "$BUILD_VARIANT" != "izzy" ]]; then
+            echo "Unsupported Android variant: $BUILD_VARIANT" >&2
+            exit 1
+          fi
+
+          version="$APP_VERSION_OVERRIDE"
+          if [[ -z "$version" ]]; then
+            while IFS='=' read -r key value; do
+              if [[ "$key" == "appVersion" ]]; then
+                version="$value"
+                break
+              fi
+            done < gradle.properties
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9._-]*)?(\+[0-9A-Za-z.-]+)?$ ]] || {
+            echo "Invalid appVersion: $version" >&2
+            exit 1
+          }
+          if [[ -n "$APP_VERSION_OVERRIDE" ]]; then
+            echo "ORG_GRADLE_PROJECT_appVersion=$version" >> "$GITHUB_ENV"
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare CI Gradle
+        uses: ./.github/actions/prepare-ci-gradle
+        with:
+          cache-scope: android-${{ inputs.variant }}-${{ inputs.assemble }}
+          cache-read-only: ${{ inputs.cache-read-only }}
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          persist-configuration-cache: 'false'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: platform-tools
+
+      - name: Prepare Android signing
+        if: inputs.variant != 'debug'
+        id: signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          ks_path="$RUNNER_TEMP/fork-release.jks"
+          keytool -genkeypair -v \
+            -keystore "$ks_path" \
+            -storepass "forkpass123" \
+            -alias "forkkey" \
+            -keypass "forkpass123" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=MetrolistFork, OU=Personal, O=Personal, L=Unknown, ST=Unknown, C=IN"
+          echo "keystore_path=$ks_path" >> "$GITHUB_OUTPUT"
+          echo "signing_available=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build Android
+        shell: bash
+        env:
+          BUILD_VARIANT: ${{ inputs.variant }}
+          ASSEMBLE: ${{ inputs.assemble }}
+          KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || 'forkpass123' }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'forkkey' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'forkpass123' }}
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [[ "$BUILD_VARIANT" != "debug" ]]; then
+            build_type="${BUILD_VARIANT^}"
+            tasks=(":androidApp:assemble$build_type")
+            extra_args=(--no-configuration-cache -x ":androidApp:lintVital$build_type")
+          else
+            tasks=(":androidApp:assembleDebug")
+          fi
+          ./gradlew "${tasks[@]}" --no-daemon --max-workers="$(nproc)" \
+            "-Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
+            "${extra_args[@]}"
+
+      - name: Collect APK
+        if: inputs.assemble
+        id: apk
+        shell: bash
+        env:
+          BUILD_VARIANT: ${{ inputs.variant }}
+          APP_VERSION: ${{ steps.config.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/collect_android_apks.py \
+            "androidApp/build/outputs/apk/$BUILD_VARIANT" dist "$APP_VERSION" "$BUILD_VARIANT"
+
+      - name: Verify APK signature
+        if: inputs.variant != 'debug' && inputs.require-signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          apksigners=("$ANDROID_HOME"/build-tools/*/apksigner)
+          test -x "${apksigners[-1]}" || { echo "apksigner was not found" >&2; exit 1; }
+          for apk in dist/*.apk; do
+            "${apksigners[-1]}" verify --verbose --print-certs "$apk"
+          done
+
+      - name: Upload Android artifact
+        if: inputs.upload-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 7
